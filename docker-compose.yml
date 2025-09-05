@@ -1,0 +1,124 @@
+services:
+  # Temporal PostgreSQL
+  postgres:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: temporal
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    ports:
+      - "5432:5432"
+    volumes:
+      - temporal_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal -d temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Application PostgreSQL
+  app-db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: orders_db
+      POSTGRES_USER: orderapp
+      POSTGRES_PASSWORD: orderapp
+    ports:
+      - "5433:5432"
+    volumes:
+      - app_postgres_data:/var/lib/postgresql/data
+      - ./scripts/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orderapp -d orders_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Temporal server
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=postgres
+      - SKIP_SCHEMA_SETUP=false
+    ports:
+      - "7233:7233"
+      - "8233:8233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Database initialization service
+  db-init:
+    build: .
+    command: python scripts/init_db.py
+    depends_on:
+      app-db:
+        condition: service_started
+    environment:
+      - PYTHONPATH=/app
+      - DOCKER_ENV=1
+      - DATABASE_HOST=app-db
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=orders_db
+      - DATABASE_USER=orderapp
+      - DATABASE_PASSWORD=orderapp
+    volumes:
+      - .:/app
+
+  # Temporal worker
+  worker:
+    build: .
+    command: python -m src.worker
+    depends_on:
+      app-db:
+        condition: service_started
+      temporal:
+        condition: service_started
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      - PYTHONPATH=/app
+      - DOCKER_ENV=1
+      - TEMPORAL_TESTING=true
+      - DATABASE_HOST=app-db
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=orders_db
+      - DATABASE_USER=orderapp
+      - DATABASE_PASSWORD=orderapp
+    restart: on-failure
+    volumes:
+      - .:/app
+
+  # API server
+  api:
+    build: .
+    command: python -m src.api
+    ports:
+      - "8000:8000"
+    depends_on:
+      app-db:
+        condition: service_started
+      temporal:
+        condition: service_started
+    environment:
+      - PYTHONPATH=/app
+      - DOCKER_ENV=1
+      - TEMPORAL_TESTING=true
+      - DATABASE_HOST=app-db
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=orders_db
+      - DATABASE_USER=orderapp
+      - DATABASE_PASSWORD=orderapp
+      - TEMPORAL_HOST=temporal
+      - TEMPORAL_PORT=7233
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+volumes:
+  temporal_postgres_data:
+  app_postgres_data:
